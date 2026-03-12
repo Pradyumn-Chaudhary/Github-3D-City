@@ -19,10 +19,8 @@ type AvatarControl =
 
 const CHUNK_SIZE = 80;
 const DESKTOP_CHUNK_LIMIT = 140;
-const MOBILE_CHUNK_LIMIT = 90;
 
 export function CityClient({ initialData }: CityClientProps) {
-  const [mobileOptimized, setMobileOptimized] = useState(false);
   const [walkMode, setWalkMode] = useState(false);
   const [flyMode, setFlyMode] = useState(false);
   const [avatarType, setAvatarType] = useState<AvatarType>("male");
@@ -44,7 +42,9 @@ export function CityClient({ initialData }: CityClientProps) {
   const [hideInfoCard, setHideInfoCard] = useState(true);
   const loadedChunkKeys = useRef(new Set<string>());
   const activeChunkKey = useRef<string | null>(null);
-  const chunkLimit = mobileOptimized ? MOBILE_CHUNK_LIMIT : DESKTOP_CHUNK_LIMIT;
+  const inFlightChunkLoads = useRef(new Map<string, Promise<void>>());
+  const chunkSession = useRef(0);
+  const chunkLimit = DESKTOP_CHUNK_LIMIT;
   const joystickPadRef = useRef<HTMLDivElement>(null);
   const joystickKnobRef = useRef<HTMLDivElement>(null);
   const joystickPointerId = useRef<number | null>(null);
@@ -53,18 +53,6 @@ export function CityClient({ initialData }: CityClientProps) {
     () => buildings.find((item) => item.username === selectedUsername) ?? null,
     [buildings, selectedUsername]
   );
-
-  useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const mediaQuery = window.matchMedia("(max-width: 1024px), (hover: none) and (pointer: coarse)");
-    const apply = () => setMobileOptimized(mediaQuery.matches);
-    apply();
-    const onChange = () => apply();
-    mediaQuery.addEventListener("change", onChange);
-    return () => mediaQuery.removeEventListener("change", onChange);
-  }, []);
 
   const mergeBuildings = useCallback((incoming: GitHubCityPayload["buildings"]) => {
     if (!incoming.length) {
@@ -92,22 +80,39 @@ export function CityClient({ initialData }: CityClientProps) {
       if (!force && loadedChunkKeys.current.has(key)) {
         return;
       }
-      loadedChunkKeys.current.add(key);
-      try {
-        const x = chunkCenter(cx);
-        const z = chunkCenter(cz);
-        const response = await fetch(
-          `/api/github-city?x=${encodeURIComponent(x)}&z=${encodeURIComponent(z)}&limit=${chunkLimit}`
-        );
-        if (!response.ok) {
-          loadedChunkKeys.current.delete(key);
-          return;
-        }
-        const payload = (await response.json()) as GitHubCityPayload;
-        mergeBuildings(payload.buildings);
-      } catch {
-        loadedChunkKeys.current.delete(key);
+      const inflight = inFlightChunkLoads.current.get(key);
+      if (inflight) {
+        await inflight;
+        return;
       }
+
+      const session = chunkSession.current;
+      loadedChunkKeys.current.add(key);
+      const request = (async () => {
+        try {
+          const x = chunkCenter(cx);
+          const z = chunkCenter(cz);
+          const response = await fetch(
+            `/api/github-city?x=${encodeURIComponent(x)}&z=${encodeURIComponent(z)}&limit=${chunkLimit}`
+          );
+          if (!response.ok) {
+            loadedChunkKeys.current.delete(key);
+            return;
+          }
+          const payload = (await response.json()) as GitHubCityPayload;
+          if (session !== chunkSession.current) {
+            return;
+          }
+          mergeBuildings(payload.buildings);
+        } catch {
+          loadedChunkKeys.current.delete(key);
+        }
+      })().finally(() => {
+        inFlightChunkLoads.current.delete(key);
+      });
+
+      inFlightChunkLoads.current.set(key, request);
+      await request;
     },
     [chunkLimit, mergeBuildings]
   );
@@ -243,6 +248,8 @@ export function CityClient({ initialData }: CityClientProps) {
       setSpawnCycle((prev) => prev + 1);
       loadedChunkKeys.current.clear();
       activeChunkKey.current = null;
+      inFlightChunkLoads.current.clear();
+      chunkSession.current += 1;
       loadChunkNeighborhood(payload.centerX, payload.centerZ, true);
       setStatus(`Jumped to @${target.username}. Respawn now uses this user building.`);
     } catch {
@@ -255,6 +262,8 @@ export function CityClient({ initialData }: CityClientProps) {
   useEffect(() => {
     loadedChunkKeys.current.clear();
     activeChunkKey.current = null;
+    inFlightChunkLoads.current.clear();
+    chunkSession.current += 1;
     loadChunkNeighborhood(initialData.centerX, initialData.centerZ, true);
   }, [initialData.centerX, initialData.centerZ, loadChunkNeighborhood]);
 
@@ -290,7 +299,6 @@ export function CityClient({ initialData }: CityClientProps) {
           avatarType={avatarType}
           spawnCycle={spawnCycle}
           onAvatarMove={onAvatarMove}
-          mobileOptimized={mobileOptimized}
         />
 
         {hideTopHud ? (

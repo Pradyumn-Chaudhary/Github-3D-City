@@ -22,8 +22,105 @@ type BaseGitHubBuilding = Omit<GitHubCityBuilding, "cityX" | "cityZ">;
 const DEFAULT_RADIUS = 140;
 const DEFAULT_LIMIT = 160;
 const MAX_USER_BATCH = 40;
+const BUILDING_CACHE_TTL_MS = 30 * 60 * 1000;
+const MISSING_BUILDING_CACHE_TTL_MS = 5 * 60 * 1000;
+const PAYLOAD_CACHE_TTL_MS = 30 * 1000;
+const MAX_CONCURRENT_GITHUB_FETCH = 8;
+const MAX_PAYLOAD_CACHE_ENTRIES = 120;
 
-const userCache = new Map<string, BaseGitHubBuilding | null>();
+type CacheEntry<T> = {
+  value: T;
+  expiresAt: number;
+};
+
+const userCache = new Map<string, CacheEntry<BaseGitHubBuilding | null>>();
+const userInFlight = new Map<string, Promise<BaseGitHubBuilding | null>>();
+const payloadCache = new Map<string, CacheEntry<GitHubCityPayload>>();
+const payloadInFlight = new Map<string, Promise<GitHubCityPayload>>();
+
+function getCached<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  const entry = cache.get(key);
+  if (!entry) {
+    return undefined;
+  }
+  if (entry.expiresAt < Date.now()) {
+    cache.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function setCached<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T,
+  ttlMs: number
+): void {
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function prunePayloadCache(): void {
+  if (payloadCache.size <= MAX_PAYLOAD_CACHE_ENTRIES) {
+    return;
+  }
+  const entries = [...payloadCache.entries()].sort((a, b) => a[1].expiresAt - b[1].expiresAt);
+  const removeCount = Math.max(1, payloadCache.size - MAX_PAYLOAD_CACHE_ENTRIES);
+  for (let i = 0; i < removeCount; i += 1) {
+    payloadCache.delete(entries[i][0]);
+  }
+}
+
+async function mapWithConcurrency<T, U>(
+  items: T[],
+  concurrency: number,
+  mapper: (item: T) => Promise<U>
+): Promise<U[]> {
+  if (!items.length) {
+    return [];
+  }
+  const results = new Array<U>(items.length);
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+
+  const worker = async () => {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      results[currentIndex] = await mapper(items[currentIndex]);
+    }
+  };
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
+function withPayloadCache(
+  key: string,
+  loader: () => Promise<GitHubCityPayload>
+): Promise<GitHubCityPayload> {
+  const cached = getCached(payloadCache, key);
+  if (cached !== undefined) {
+    return Promise.resolve(cached);
+  }
+
+  const inFlight = payloadInFlight.get(key);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const promise = loader()
+    .then((payload) => {
+      setCached(payloadCache, key, payload, PAYLOAD_CACHE_TTL_MS);
+      prunePayloadCache();
+      return payload;
+    })
+    .finally(() => {
+      payloadInFlight.delete(key);
+    });
+
+  payloadInFlight.set(key, promise);
+  return promise;
+}
 
 function sanitizeUsernames(usernames: string[]): string[] {
   return [...new Set(usernames.map((x) => x.trim().toLowerCase()).filter(Boolean))].slice(
@@ -209,34 +306,48 @@ async function fetchGitHubBaseBuilding(username: string): Promise<BaseGitHubBuil
   if (!key) {
     return null;
   }
-  if (userCache.has(key)) {
-    return userCache.get(key) ?? null;
+
+  const cached = getCached(userCache, key);
+  if (cached !== undefined) {
+    return cached;
   }
 
-  const response = await fetch(`https://api.github.com/users/${encodeURIComponent(key)}`, {
-    headers: githubHeaders(),
-    cache: "force-cache"
+  const inFlight = userInFlight.get(key);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const request = (async () => {
+    const response = await fetch(`https://api.github.com/users/${encodeURIComponent(key)}`, {
+      headers: githubHeaders(),
+      cache: "force-cache"
+    });
+
+    let user: GitHubUserNode | null = null;
+    if (response.ok) {
+      user = (await response.json()) as GitHubUserNode;
+    } else {
+      user = await fetchGitHubUserFromHtml(key);
+    }
+    if (!user) {
+      setCached(userCache, key, null, MISSING_BUILDING_CACHE_TTL_MS);
+      return null;
+    }
+
+    const contribution = await fetchPublicContributions(key);
+    const normalized = normalizeGitHubUser(
+      user,
+      contribution.yearContributions,
+      contribution.activeContributionDays
+    );
+    setCached(userCache, key, normalized, BUILDING_CACHE_TTL_MS);
+    return normalized;
+  })().finally(() => {
+    userInFlight.delete(key);
   });
 
-  let user: GitHubUserNode | null = null;
-  if (response.ok) {
-    user = (await response.json()) as GitHubUserNode;
-  } else {
-    user = await fetchGitHubUserFromHtml(key);
-  }
-  if (!user) {
-    userCache.set(key, null);
-    return null;
-  }
-
-  const contribution = await fetchPublicContributions(key);
-  const normalized = normalizeGitHubUser(
-    user,
-    contribution.yearContributions,
-    contribution.activeContributionDays
-  );
-  userCache.set(key, normalized);
-  return normalized;
+  userInFlight.set(key, request);
+  return request;
 }
 
 function attachPlacement(base: BaseGitHubBuilding, placement: CityPlacement): GitHubCityBuilding {
@@ -260,8 +371,10 @@ async function buildPayloadFromPlacements(
     return emptyPayload(options.centerX, options.centerZ, options.radius);
   }
 
-  const baseResults = await Promise.all(
-    placements.map((item) => fetchGitHubBaseBuilding(item.username))
+  const baseResults = await mapWithConcurrency(
+    placements,
+    MAX_CONCURRENT_GITHUB_FETCH,
+    (item) => fetchGitHubBaseBuilding(item.username)
   );
   const baseByUsername = new Map<string, BaseGitHubBuilding>();
   baseResults.forEach((base) => {
@@ -290,12 +403,27 @@ export async function fetchCityPayload(rawUsernames: string[]): Promise<GitHubCi
   if (!usernames.length) {
     return emptyPayload();
   }
-  const placements = await Promise.all(usernames.map((username) => ensurePlacement(username)));
-  return buildPayloadFromPlacements(placements, {
-    anchorUsername: usernames[0] ?? null,
-    centerX: placements[0]?.cityX ?? 0,
-    centerZ: placements[0]?.cityZ ?? 0,
-    radius: DEFAULT_RADIUS
+  const cacheKey = `list:${usernames.join(",")}`;
+  return withPayloadCache(cacheKey, async () => {
+    const baseResults = await mapWithConcurrency(
+      usernames,
+      MAX_CONCURRENT_GITHUB_FETCH,
+      (username) => fetchGitHubBaseBuilding(username)
+    );
+    const validUsernames = baseResults
+      .filter((item): item is BaseGitHubBuilding => Boolean(item))
+      .map((item) => item.username);
+    if (!validUsernames.length) {
+      return emptyPayload();
+    }
+
+    const placements = await Promise.all(validUsernames.map((username) => ensurePlacement(username)));
+    return buildPayloadFromPlacements(placements, {
+      anchorUsername: validUsernames[0] ?? null,
+      centerX: placements[0]?.cityX ?? 0,
+      centerZ: placements[0]?.cityZ ?? 0,
+      radius: DEFAULT_RADIUS
+    });
   });
 }
 
@@ -305,12 +433,17 @@ export async function fetchCityPayloadByCoordinate(
   _radius = DEFAULT_RADIUS,
   limit = DEFAULT_LIMIT
 ): Promise<GitHubCityPayload> {
-  const placements = await getNearbyPlacements(centerX, centerZ, 0, limit);
-  return buildPayloadFromPlacements(placements, {
-    anchorUsername: null,
-    centerX,
-    centerZ,
-    radius: 0
+  const safeLimit = Math.max(20, Math.min(240, Math.floor(limit)));
+  const safeRadius = Math.max(30, Math.min(280, Math.floor(_radius)));
+  const cacheKey = `coord:${Math.round(centerX)}:${Math.round(centerZ)}:${safeRadius}:${safeLimit}`;
+  return withPayloadCache(cacheKey, async () => {
+    const placements = await getNearbyPlacements(centerX, centerZ, safeRadius, safeLimit);
+    return buildPayloadFromPlacements(placements, {
+      anchorUsername: null,
+      centerX,
+      centerZ,
+      radius: safeRadius
+    });
   });
 }
 
@@ -323,22 +456,37 @@ export async function fetchCityPayloadByUsername(
   if (!key) {
     return emptyPayload();
   }
-  const anchorPlacement = await ensurePlacement(key);
-  const nearby = await getNearbyPlacements(anchorPlacement.cityX, anchorPlacement.cityZ, 0, limit);
-  const hasAnchor = nearby.some((item) => item.username === key);
-  const placements = hasAnchor ? nearby : [anchorPlacement, ...nearby];
+  const safeLimit = Math.max(20, Math.min(240, Math.floor(limit)));
+  const safeRadius = Math.max(30, Math.min(280, Math.floor(_radius)));
+  const cacheKey = `user:${key}:${safeRadius}:${safeLimit}`;
+  return withPayloadCache(cacheKey, async () => {
+    const anchorBase = await fetchGitHubBaseBuilding(key);
+    if (!anchorBase) {
+      return emptyPayload();
+    }
 
-  const payload = await buildPayloadFromPlacements(placements, {
-    anchorUsername: key,
-    centerX: anchorPlacement.cityX,
-    centerZ: anchorPlacement.cityZ,
-    radius: 0
+    const anchorPlacement = await ensurePlacement(key);
+    const nearby = await getNearbyPlacements(
+      anchorPlacement.cityX,
+      anchorPlacement.cityZ,
+      safeRadius,
+      safeLimit
+    );
+    const hasAnchor = nearby.some((item) => item.username === key);
+    const placements = hasAnchor ? nearby : [anchorPlacement, ...nearby];
+
+    const payload = await buildPayloadFromPlacements(placements, {
+      anchorUsername: key,
+      centerX: anchorPlacement.cityX,
+      centerZ: anchorPlacement.cityZ,
+      radius: safeRadius
+    });
+
+    if (!payload.buildings.length) {
+      return emptyPayload(anchorPlacement.cityX, anchorPlacement.cityZ, safeRadius);
+    }
+    return payload;
   });
-
-  if (!payload.buildings.length) {
-    return emptyPayload(anchorPlacement.cityX, anchorPlacement.cityZ, 0);
-  }
-  return payload;
 }
 
 export async function fetchCityPayloadByLatLng(

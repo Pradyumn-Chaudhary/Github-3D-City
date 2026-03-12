@@ -281,14 +281,30 @@ export async function ensurePlacement(username: string): Promise<CityPlacement> 
 export async function getNearbyPlacements(
   centerX: number,
   centerZ: number,
-  _radius: number,
+  radius: number,
   limit: number
 ): Promise<CityPlacement[]> {
   await ensureSchema();
   const safeLimit = Math.max(1, Math.min(320, Math.floor(limit)));
+  const safeRadius = Number.isFinite(radius) && radius > 0
+    ? Math.max(20, Math.min(CITY_MAX_COORD * 2, Math.floor(radius)))
+    : Math.max(80, Math.min(CITY_MAX_COORD * 2, Math.ceil(Math.sqrt(safeLimit) * CITY_GRID_STEP * 3)));
+  const minX = centerX - safeRadius;
+  const maxX = centerX + safeRadius;
+  const minZ = centerZ - safeRadius;
+  const maxZ = centerZ + safeRadius;
 
   if (!d1Enabled) {
-    return [...localPlacementStore.values()]
+    const all = [...localPlacementStore.values()];
+    const nearby = all.filter(
+      (item) =>
+        item.cityX >= minX &&
+        item.cityX <= maxX &&
+        item.cityZ >= minZ &&
+        item.cityZ <= maxZ
+    );
+    const source = nearby.length >= safeLimit ? nearby : all;
+    return source
       .sort((a, b) => {
         const da = (a.cityX - centerX) ** 2 + (a.cityZ - centerZ) ** 2;
         const db = (b.cityX - centerX) ** 2 + (b.cityZ - centerZ) ** 2;
@@ -297,7 +313,21 @@ export async function getNearbyPlacements(
       .slice(0, safeLimit);
   }
 
-  const result = await runD1Query<PlacementRow>(
+  const boundedResult = await runD1Query<PlacementRow>(
+    `SELECT username, x, z
+     FROM city_users
+     WHERE x BETWEEN ?1 AND ?2
+       AND z BETWEEN ?3 AND ?4
+     ORDER BY ((x - ?5) * (x - ?5)) + ((z - ?6) * (z - ?6))
+     LIMIT ?7`,
+    [minX, maxX, minZ, maxZ, centerX, centerZ, safeLimit]
+  );
+  const boundedRows = boundedResult.results ?? [];
+  if (boundedRows.length >= safeLimit) {
+    return boundedRows.map(toPlacement);
+  }
+
+  const fallbackResult = await runD1Query<PlacementRow>(
     `SELECT username, x, z
      FROM city_users
      ORDER BY ((x - ?1) * (x - ?1)) + ((z - ?2) * (z - ?2))
@@ -305,7 +335,7 @@ export async function getNearbyPlacements(
     [centerX, centerZ, safeLimit]
   );
 
-  return (result.results ?? []).map(toPlacement);
+  return (fallbackResult.results ?? []).map(toPlacement);
 }
 
 export function isD1Configured(): boolean {

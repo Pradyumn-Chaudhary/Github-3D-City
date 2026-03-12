@@ -2,7 +2,7 @@
 
 import { Html, OrbitControls, Sky, Stars, useTexture } from "@react-three/drei";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { memo, useEffect, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import type { GitHubCityBuilding } from "@/lib/github/types";
 import image1 from "@/assets/image1.png";
@@ -119,7 +119,6 @@ type CityLandCanvasProps = {
   avatarType: AvatarType;
   spawnCycle: number;
   onAvatarMove?: (x: number, z: number) => void;
-  mobileOptimized?: boolean;
 };
 
 type PositionedBuilding = {
@@ -553,6 +552,10 @@ function AvatarWalker({
   const landingPulse = useRef(0);
   const drag = useRef({ active: false, x: 0, y: 0 });
   const dragPointerId = useRef<number | null>(null);
+  const touchPointers = useRef<Map<number, { x: number; y: number }>>(
+    new Map(),
+  );
+  const pinchDistance = useRef<number | null>(null);
   const moveEmitElapsed = useRef(0);
   const joystick = useRef({ x: 0, y: 0, active: false });
 
@@ -637,6 +640,8 @@ function AvatarWalker({
       joystick.current = { x: 0, y: 0, active: false };
       drag.current.active = false;
       dragPointerId.current = null;
+      touchPointers.current.clear();
+      pinchDistance.current = null;
     };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
@@ -751,11 +756,29 @@ function AvatarWalker({
       if (!enabled) {
         return;
       }
-      if (event.pointerType === "mouse" && event.button !== 0) {
-        return;
-      }
       const target = event.target as HTMLElement | null;
       if (!target?.closest("canvas")) {
+        return;
+      }
+      if (event.pointerType === "touch") {
+        touchPointers.current.set(event.pointerId, {
+          x: event.clientX,
+          y: event.clientY,
+        });
+        if (touchPointers.current.size >= 2) {
+          const points = Array.from(touchPointers.current.values());
+          const [first, second] = points;
+          pinchDistance.current = Math.hypot(
+            second.x - first.x,
+            second.y - first.y,
+          );
+          drag.current.active = false;
+          dragPointerId.current = null;
+          return;
+        }
+        pinchDistance.current = null;
+      }
+      if (event.pointerType === "mouse" && event.button !== 0) {
         return;
       }
       drag.current.active = true;
@@ -764,7 +787,45 @@ function AvatarWalker({
       drag.current.y = event.clientY;
     };
     const onPointerMove = (event: PointerEvent) => {
-      if (!enabled || !drag.current.active) {
+      if (!enabled) {
+        return;
+      }
+      if (event.pointerType === "touch") {
+        const tracked = touchPointers.current.get(event.pointerId);
+        if (tracked) {
+          tracked.x = event.clientX;
+          tracked.y = event.clientY;
+          touchPointers.current.set(event.pointerId, tracked);
+        }
+        if (touchPointers.current.size >= 2) {
+          const points = Array.from(touchPointers.current.values());
+          const [first, second] = points;
+          const nextDistance = Math.hypot(
+            second.x - first.x,
+            second.y - first.y,
+          );
+          if (pinchDistance.current !== null) {
+            const zoomDelta = (pinchDistance.current - nextDistance) * 0.018;
+            if (Math.abs(zoomDelta) > 0.0001) {
+              zoomDistance.current = THREE.MathUtils.clamp(
+                zoomDistance.current + zoomDelta,
+                4.6,
+                24,
+              );
+              zoomHeight.current = THREE.MathUtils.clamp(
+                zoomDistance.current * 0.58,
+                3.1,
+                11.2,
+              );
+              updateOrbitOffset();
+            }
+          }
+          pinchDistance.current = nextDistance;
+          event.preventDefault();
+          return;
+        }
+      }
+      if (!drag.current.active) {
         return;
       }
       if (
@@ -789,6 +850,19 @@ function AvatarWalker({
       updateOrbitOffset();
     };
     const onPointerUp = (event: PointerEvent) => {
+      if (event.pointerType === "touch") {
+        touchPointers.current.delete(event.pointerId);
+        if (touchPointers.current.size >= 2) {
+          const points = Array.from(touchPointers.current.values());
+          const [first, second] = points;
+          pinchDistance.current = Math.hypot(
+            second.x - first.x,
+            second.y - first.y,
+          );
+        } else {
+          pinchDistance.current = null;
+        }
+      }
       if (
         dragPointerId.current !== null &&
         event.pointerId !== dragPointerId.current
@@ -797,6 +871,16 @@ function AvatarWalker({
       }
       drag.current.active = false;
       dragPointerId.current = null;
+      if (event.pointerType === "touch" && touchPointers.current.size === 1) {
+        const remaining = Array.from(touchPointers.current.entries())[0];
+        if (remaining) {
+          const [remainingId, point] = remaining;
+          drag.current.active = true;
+          dragPointerId.current = remainingId;
+          drag.current.x = point.x;
+          drag.current.y = point.y;
+        }
+      }
     };
     window.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("pointermove", onPointerMove, { passive: false });
@@ -1271,23 +1355,21 @@ const CityBuilding = memo(function CityBuilding({
         </mesh>
       ))}
 
-      {!lowPerf || selected || isCentral ? (
-        <Html
-          transform
-          sprite
-          center
-          distanceFactor={isCentral ? 24 : 18}
-          position={[0, podiumHeight + coreHeight + (isCentral ? 0.85 : 0.58), 0]}
-        >
-          <img
-            src={building.avatarUrl}
-            alt={`${building.username} avatar`}
-            className={`buildingAvatar ${isCentral ? "buildingAvatarLarge" : ""}`}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-          />
-        </Html>
-      ) : null}
+      <Html
+        transform
+        sprite
+        center
+        distanceFactor={isCentral ? 24 : 18}
+        position={[0, podiumHeight + coreHeight + (isCentral ? 0.85 : 0.58), 0]}
+      >
+        <img
+          src={building.avatarUrl}
+          alt={`${building.username} avatar`}
+          className={`buildingAvatar ${isCentral ? "buildingAvatarLarge" : ""}`}
+          loading="lazy"
+          referrerPolicy="no-referrer"
+        />
+      </Html>
 
     </group>
   );
@@ -1405,7 +1487,11 @@ const BoundaryBillboard = memo(function BoundaryBillboard({ item }: { item: Bill
   );
 });
 
-function SkyWeatherSystem({ lowPerf = false }: { lowPerf?: boolean }) {
+function SkyWeatherSystem({
+  lowPerf = false,
+}: {
+  lowPerf?: boolean;
+}) {
   const { scene } = useThree();
   const skyGroupRef = useRef<THREE.Group>(null);
   const fogRef = useRef<THREE.Fog>(null);
@@ -1878,6 +1964,112 @@ const SatelliteBillboard = memo(function SatelliteBillboard({ item }: { item: Sa
   );
 });
 
+function SelectedBuildingSpotlight({
+  target,
+}: {
+  target: { x: number; y: number; z: number } | null;
+}) {
+  const lightRef = useRef<THREE.SpotLight>(null);
+  const lightTargetRef = useRef<THREE.Object3D>(null);
+  const sourceOrbRef = useRef<THREE.Mesh>(null);
+  const beamRef = useRef<THREE.Mesh>(null);
+  const sourcePos = useMemo(() => new THREE.Vector3(), []);
+  const targetPos = useMemo(() => new THREE.Vector3(), []);
+  const direction = useMemo(() => new THREE.Vector3(), []);
+  const beamMid = useMemo(() => new THREE.Vector3(), []);
+  const beamQuaternion = useMemo(() => new THREE.Quaternion(), []);
+  const beamAxis = useMemo(() => new THREE.Vector3(0, 1, 0), []);
+
+  useEffect(() => {
+    if (!lightRef.current || !lightTargetRef.current) {
+      return;
+    }
+    lightRef.current.target = lightTargetRef.current;
+  }, []);
+
+  useFrame(({ clock }) => {
+    if (!lightRef.current || !lightTargetRef.current || !sourceOrbRef.current || !beamRef.current) {
+      return;
+    }
+
+    if (!target) {
+      lightRef.current.visible = false;
+      sourceOrbRef.current.visible = false;
+      beamRef.current.visible = false;
+      return;
+    }
+
+    const elapsed = clock.getElapsedTime();
+    const orbitRadius = 7.5;
+    const sourceY = SKY_SPAWN_CENTER_Y + 16 + Math.sin(elapsed * 0.9) * 1.8;
+    sourcePos.set(
+      target.x + Math.cos(elapsed * 0.52) * orbitRadius,
+      sourceY,
+      target.z + Math.sin(elapsed * 0.52) * orbitRadius,
+    );
+    targetPos.set(target.x, Math.max(1.3, target.y), target.z);
+
+    lightTargetRef.current.position.copy(targetPos);
+    lightRef.current.visible = true;
+    lightRef.current.position.copy(sourcePos);
+    lightRef.current.intensity = 3 + Math.sin(elapsed * 2.4) * 0.25;
+    lightRef.current.distance = 360;
+    lightRef.current.angle = 0.2;
+    lightRef.current.penumbra = 0.58;
+    lightRef.current.decay = 1.2;
+    lightRef.current.target.updateMatrixWorld();
+
+    sourceOrbRef.current.visible = true;
+    sourceOrbRef.current.position.copy(sourcePos);
+
+    direction.subVectors(targetPos, sourcePos);
+    const beamLength = Math.max(0.001, direction.length());
+    beamMid.copy(sourcePos).addScaledVector(direction, 0.5);
+    // Cone tip should stay in the sky and spread toward the building.
+    direction.multiplyScalar(-1).normalize();
+    beamQuaternion.setFromUnitVectors(beamAxis, direction);
+
+    beamRef.current.visible = true;
+    beamRef.current.position.copy(beamMid);
+    beamRef.current.quaternion.copy(beamQuaternion);
+    beamRef.current.scale.set(2.3, beamLength, 2.3);
+    (beamRef.current.material as THREE.MeshBasicMaterial).opacity =
+      0.09 + ((Math.sin(elapsed * 4.2) + 1) / 2) * 0.06;
+  });
+
+  return (
+    <>
+      <object3D ref={lightTargetRef} />
+      <spotLight
+        ref={lightRef}
+        position={[0, SKY_SPAWN_CENTER_Y + 16, 0]}
+        intensity={3}
+        distance={360}
+        angle={0.2}
+        penumbra={0.58}
+        decay={1.2}
+        color="#bce7ff"
+      />
+      <mesh ref={sourceOrbRef} position={[0, SKY_SPAWN_CENTER_Y + 16, 0]}>
+        <sphereGeometry args={[1.35, 18, 18]} />
+        <meshBasicMaterial color="#8dd6ff" toneMapped={false} />
+      </mesh>
+      <mesh ref={beamRef} position={[0, SKY_SPAWN_CENTER_Y / 2, 0]}>
+        <coneGeometry args={[1, 1, 24, 1, true]} />
+        <meshBasicMaterial
+          color="#83d4ff"
+          transparent
+          opacity={0.12}
+          depthWrite={false}
+          toneMapped={false}
+          blending={THREE.AdditiveBlending}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+    </>
+  );
+}
+
 export function CityLandCanvas({
   buildings,
   anchorUsername,
@@ -1889,35 +2081,25 @@ export function CityLandCanvas({
   avatarType,
   spawnCycle,
   onAvatarMove,
-  mobileOptimized = false,
 }: CityLandCanvasProps) {
+  const [interactionCenter, setInteractionCenter] = useState<{
+    x: number;
+    z: number;
+  } | null>(null);
   const boundaryBillboards = useMemo(() => createBoundaryBillboards(), []);
   const satelliteBillboards = useMemo(() => createSatelliteBillboards(), []);
-  const streamMode = buildings.length > (mobileOptimized ? 90 : 130);
-  const lowPerfMode =
-    buildings.length > 160 || (mobileOptimized && buildings.length > 90);
+  const streamMode = buildings.length > 130;
+  const lowPerfMode = buildings.length > 160;
   const maxVisibleBuildings = lowPerfMode
-    ? mobileOptimized
-      ? 90
-      : 180
+    ? 180
     : streamMode
-      ? mobileOptimized
-        ? 120
-        : 220
-      : mobileOptimized
-        ? 150
-        : 260;
+      ? 220
+      : 260;
   const fullDetailCount = lowPerfMode
-    ? mobileOptimized
-      ? 24
-      : 44
+    ? 44
     : streamMode
-      ? mobileOptimized
-        ? 34
-        : 62
-      : mobileOptimized
-        ? 44
-        : 90;
+      ? 62
+      : 90;
   const roadOffsets = useMemo(() => {
     const lanes = lowPerfMode ? 19 : streamMode ? 27 : 33;
     const span = 512;
@@ -1935,13 +2117,48 @@ export function CityLandCanvas({
   );
   const visibleSatelliteBillboards = useMemo(() => {
     if (lowPerfMode || streamMode) {
-      const target = mobileOptimized ? 8 : 10;
+      const target = 10;
       return pickDistributedItems(satelliteBillboards, target);
     }
-    return mobileOptimized
-      ? pickDistributedItems(satelliteBillboards, 8)
-      : satelliteBillboards;
-  }, [lowPerfMode, streamMode, mobileOptimized, satelliteBillboards]);
+    return satelliteBillboards;
+  }, [lowPerfMode, streamMode, satelliteBillboards]);
+
+  useEffect(() => {
+    if (!walkMode) {
+      setInteractionCenter(null);
+    }
+  }, [walkMode]);
+
+  const onAvatarMoveTracked = useCallback(
+    (x: number, z: number) => {
+      if (walkMode) {
+        setInteractionCenter((prev) => {
+          if (prev && Math.abs(prev.x - x) < 1 && Math.abs(prev.z - z) < 1) {
+            return prev;
+          }
+          return { x, z };
+        });
+      }
+      onAvatarMove?.(x, z);
+    },
+    [onAvatarMove, walkMode],
+  );
+
+  const selectedSpotTarget = useMemo(() => {
+    if (!selectedUsername) {
+      return null;
+    }
+    const selected = buildings.find((item) => item.username === selectedUsername);
+    if (!selected) {
+      return null;
+    }
+    const geometry = towerGeometry(selected, false);
+    return {
+      x: selected.cityX,
+      y: geometry.podiumHeight + geometry.coreHeight + 0.8,
+      z: selected.cityZ,
+    };
+  }, [buildings, selectedUsername]);
 
   const layout = useMemo(() => {
     if (!buildings.length) {
@@ -1955,6 +2172,10 @@ export function CityLandCanvas({
 
     const anchor =
       buildings.find((b) => b.username === anchorUsername) ?? buildings[0];
+    const interactionOrigin =
+      walkMode && interactionCenter
+        ? interactionCenter
+        : { x: anchor.cityX, z: anchor.cityZ };
     const anchorGeo = towerGeometry(anchor, false);
     const placed = buildings
       .map((building) => ({
@@ -1969,8 +2190,10 @@ export function CityLandCanvas({
           Math.abs(item.z) < CITY_BOUNDS - 6
       )
       .sort((a, b) => {
-        const aDist = (a.x - anchor.cityX) ** 2 + (a.z - anchor.cityZ) ** 2;
-        const bDist = (b.x - anchor.cityX) ** 2 + (b.z - anchor.cityZ) ** 2;
+        const aDist =
+          (a.x - interactionOrigin.x) ** 2 + (a.z - interactionOrigin.z) ** 2;
+        const bDist =
+          (b.x - interactionOrigin.x) ** 2 + (b.z - interactionOrigin.z) ** 2;
         return aDist - bDist;
       })
       .slice(0, maxVisibleBuildings);
@@ -2007,10 +2230,12 @@ export function CityLandCanvas({
     anchorUsername,
     buildings,
     fullDetailCount,
+    interactionCenter,
     maxVisibleBuildings,
     selectedUsername,
     spawnFromGlobe,
     spawnCycle,
+    walkMode,
   ]);
 
   return (
@@ -2026,6 +2251,7 @@ export function CityLandCanvas({
     >
       <SkyWeatherSystem lowPerf={lowPerfMode || streamMode} />
       <SkySpawnGlobe />
+      <SelectedBuildingSpotlight target={selectedSpotTarget} />
 
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]}>
         <planeGeometry args={[GROUND_SIZE, GROUND_SIZE]} />
@@ -2094,7 +2320,7 @@ export function CityLandCanvas({
         avatarType={avatarType}
         spawnPoint={layout.spawnPoint}
         spawnToken={layout.spawnToken}
-        onMove={onAvatarMove}
+        onMove={onAvatarMoveTracked}
       />
 
       {!walkMode ? (
